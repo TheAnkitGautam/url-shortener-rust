@@ -37,15 +37,6 @@ docker run -d -p 6379:6379 redis:7
 cargo run
 ```
 
-## Load Test Result
-
-Tested with k6 on a single ECS Fargate task (0.5 vCPU, 1 GB RAM):
-
-| Redis | RPS | p95 latency |
-|-------|-----|-------------|
-| Enabled | 400 | ~88ms |
-| Disabled | 400 | ~3,000ms |
-
 ## Project Structure
 
 ```
