@@ -3,8 +3,9 @@ mod features;
 mod infrastructure;
 mod models;
 
-use axum::http::{header, HeaderValue, Method};
 use axum::{
+    extract::State,
+    http::{header, HeaderValue, Method, StatusCode},
     routing::{get, post},
     Router,
 };
@@ -80,18 +81,28 @@ async fn main() {
     };
 
     // Background click-event worker
-    let worker_sqs = sqs_client.clone();
-    let worker_db = db.clone();
-    let worker_queue = config.sqs_click_events_queue_url.clone();
+    if !config.sqs_click_events_queue_url.is_empty() {
+        let worker_sqs = sqs_client.clone();
+        let worker_db = db.clone();
+        let worker_queue = config.sqs_click_events_queue_url.clone();
 
-    tokio::spawn(async move {
-        infrastructure::workers::click_event_worker::run_click_event_worker(
-            worker_sqs,
-            worker_db,
-            worker_queue,
-        )
-        .await;
-    });
+        tokio::spawn(async move {
+            infrastructure::workers::click_event_worker::run_click_event_worker(
+                worker_sqs,
+                worker_db,
+                worker_queue,
+            )
+            .await;
+        });
+    } else {
+        tracing::warn!("SQS_CLICK_EVENTS_QUEUE_URL is empty; ClickEventWorker disabled");
+    }
+
+    let allowed_origins: Vec<HeaderValue> = config
+        .cors_origins
+        .iter()
+        .filter_map(|o| o.parse::<HeaderValue>().ok())
+        .collect();
 
     // Routes
     let app = Router::new()
@@ -131,12 +142,13 @@ async fn main() {
             "/api/links/:code/analytics",
             get(features::links::handlers::get_analytics),
         )
-        // Health
+        // Health checks (liveness & readiness for ECS/ALB)
         .route("/health", get(|| async { "OK" }))
+        .route("/health/ready", get(readiness_check))
         .layer(TraceLayer::new_for_http())
         .layer(
             CorsLayer::new()
-                .allow_origin("http://localhost:3000".parse::<HeaderValue>().unwrap())
+                .allow_origin(allowed_origins)
                 .allow_credentials(true)
                 .allow_methods([
                     Method::GET,
@@ -158,5 +170,47 @@ async fn main() {
         .await
         .expect("Failed to bind");
 
-    axum::serve(listener, app).await.expect("Server error");
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Server error");
+}
+
+async fn readiness_check(State(state): State<AppState>) -> StatusCode {
+    match sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(_) => StatusCode::OK,
+        Err(err) => {
+            tracing::error!("Readiness check failed: {:?}", err);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    tracing::info!("Shutdown signal received, draining connections...");
 }

@@ -59,8 +59,18 @@ impl IntoResponse for AppError {
             ),
         };
 
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, [(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({ "error": message }))).into_response()
     }
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gone_response_is_not_cached() {
+        let response = AppError::Gone("expired".into()).into_response();
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-store");
+    }
+}

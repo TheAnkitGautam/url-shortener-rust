@@ -25,6 +25,7 @@ pub async fn redirect(
     State(state): State<AppState>,
     Path(code): Path<String>,
     headers: HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
 ) -> AppResult<Response> {
     let cached: Option<CachedLink> = if state.config.use_redirect_cache {
         state.redis.get(&cache_keys::redirect_key(&code)).await?
@@ -43,35 +44,39 @@ pub async fn redirect(
 
     if let Some(exp) = cached.expires_at {
         if Utc::now() > exp {
-            return Err(AppError::Gone("This link has expired".to_string()));
-        }
-    }
-
-    if state.config.use_click_counters {
-        if let Some(max) = cached.max_clicks {
-            let count = state
-                .redis
-                .increment(&cache_keys::clicks_key(&code))
-                .await?;
-            if count == 1 {
-                state
-                    .redis
-                    .expire(
-                        &cache_keys::clicks_key(&code),
-                        Duration::from_secs(86400 * 30),
-                    )
-                    .await?;
-            }
-            if count > max as i64 {
-                return Err(AppError::Gone(
-                    "This link has reached its click limit".to_string(),
-                ));
-            }
+            return Ok(gone_response(&headers, "This link has expired"));
         }
     }
 
     if cached.variants.is_empty() {
         return Err(AppError::Internal(anyhow::anyhow!("No variants on link")));
+    }
+    if state.config.use_click_counters {
+        let key = cache_keys::clicks_key(&code);
+        let initial = state
+            .redis
+            .reserve_click(&key, -1, cached.max_clicks)
+            .await?;
+        let allowed = if initial == -1 {
+            let baseline = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM click_events WHERE short_link_id = $1",
+            )
+            .bind(cached.id)
+            .fetch_one(&state.db)
+            .await?;
+            state
+                .redis
+                .reserve_click(&key, baseline, cached.max_clicks)
+                .await?
+        } else {
+            initial
+        };
+        if allowed == 0 {
+            return Ok(gone_response(
+                &headers,
+                "This link has reached its click limit",
+            ));
+        }
     }
 
     let (variant_id, destination_url) = if cached.is_ab_test && cached.variants.len() > 1 {
@@ -83,11 +88,24 @@ pub async fn redirect(
         )
     };
 
-    let ip = headers
+    let ip: String = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .map(|value| value.chars().take(45).collect())
+        .unwrap_or_else(|| {
+            peer.map(|info| info.0 .0.ip().to_string())
+                .unwrap_or_default()
+        });
     let user_agent = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -175,4 +193,27 @@ fn pick_variant(variants: &[CachedVariant]) -> (Uuid, String) {
     }
     let last = &variants[variants.len() - 1];
     (last.id, last.destination_url.clone())
+}
+
+fn gone_response(headers: &HeaderMap, message: &'static str) -> Response {
+    let wants_html = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map_or(false, |v| {
+            v.split(',')
+                .any(|part| part.trim().starts_with("text/html"))
+        });
+    if !wants_html {
+        return AppError::Gone(message.to_owned()).into_response();
+    }
+    let body = format!("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Link unavailable</title></head><body style='font-family:system-ui,sans-serif;background:#f5f7fb;color:#1f2937;margin:0;display:grid;place-items:center;min-height:100vh'><main style='background:white;padding:2rem;border-radius:1rem;box-shadow:0 1px 12px #0002;max-width:32rem;margin:1rem'><h1>Link unavailable</h1><p>{message}</p></main></body></html>");
+    (
+        axum::http::StatusCode::GONE,
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::VARY, "Accept"),
+        ],
+        axum::response::Html(body),
+    )
+        .into_response()
 }

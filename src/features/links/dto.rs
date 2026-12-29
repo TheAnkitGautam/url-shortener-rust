@@ -6,6 +6,7 @@ use validator::Validate;
 #[derive(Debug, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateVariantRequest {
+    #[validate(length(min = 1, max = 50))]
     pub label: String,
 
     #[validate(url)]
@@ -43,20 +44,34 @@ pub struct LinkDetailsResponse {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub max_clicks: Option<i32>,
-    pub variants: Vec<VariantResponse>,
+    pub variants: Vec<VariantDetailsResponse>,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantDetailsResponse {
+    pub id: Uuid,
+    pub label: String,
+    pub destination_url: String,
+    pub traffic_percentage: i32,
+    pub clicks: i64,
+}
 #[derive(Debug, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLinkRequest {
     pub is_active: Option<bool>,
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub clear_expires_at: bool,
     pub max_clicks: Option<i32>,
+    #[serde(default)]
+    pub clear_max_clicks: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyticsQuery {
+    pub days: Option<i64>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
 }

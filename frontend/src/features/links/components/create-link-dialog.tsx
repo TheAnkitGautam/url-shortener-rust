@@ -19,7 +19,8 @@ import { fromLocalInputDateTime } from "../../../lib/dates";
 import { createLinkSchema, type CreateLinkInput, type CreateLinkOutput } from "../link-schemas";
 import { useCreateLink } from "../use-links";
 import { copyToClipboard } from "../../../lib/clipboard";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+const EMPTY_VARIANTS: NonNullable<CreateLinkInput["variants"]> = [];
 
 const defaultValues: CreateLinkInput = {
   mode: "single",
@@ -41,9 +42,11 @@ export function CreateLinkDialog() {
     defaultValues,
   });
   const mode = useWatch({ control: form.control, name: "mode" });
-  const watchedVariants = useWatch({ control: form.control, name: "variants" }) ?? [];
+  const watchedVariants = useWatch({ control: form.control, name: "variants" }) ?? EMPTY_VARIANTS;
   const variants = useFieldArray({ control: form.control, name: "variants" });
   const totalTraffic = watchedVariants.reduce((sum, item) => sum + Number(item.trafficPercentage || 0), 0);
+  const { trigger, formState: { isSubmitted } } = form;
+  useEffect(() => { if (isSubmitted) void trigger("variants"); }, [watchedVariants, mode, isSubmitted, trigger]);
 
   const onSubmit = form.handleSubmit(async (values) => {
     try {

@@ -1,29 +1,9 @@
-
 # syntax=docker/dockerfile:1
 
 # =========================================================
-# 1. FRONTEND BUILD
+# 1. RUST BASE IMAGE
 # =========================================================
-FROM node:24-alpine AS frontend
-
-WORKDIR /app/frontend
-
-# Install dependencies only when package files change
-COPY frontend/package.json frontend/package-lock.json ./
-
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci
-
-# Build React application
-COPY frontend/ ./
-
-RUN npm run build
-
-
-# =========================================================
-# 2. RUST BASE IMAGE
-# =========================================================
-FROM rust:1.101-slim-bookworm AS rust-base
+FROM rust:1-slim-bookworm AS rust-base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -32,68 +12,66 @@ RUN apt-get update \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install cargo-chef
 RUN cargo install cargo-chef --locked
 
 WORKDIR /app
 
-ENV SQLX_OFFLINE=true
-
-
 # =========================================================
-# 3. RUST DEPENDENCY PLANNER
+# 2. DEPENDENCY PLANNER
 # =========================================================
 FROM rust-base AS planner
 
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY migrations ./migrations
 
-# Generate dependency recipe
 RUN cargo chef prepare --recipe-path recipe.json
 
-
 # =========================================================
-# 4. RUST BUILDER
+# 3. BUILDER
 # =========================================================
 FROM rust-base AS builder
 
-# Copy dependency recipe
 COPY --from=planner /app/recipe.json recipe.json
 
-# Compile dependencies separately.
-# This layer is reused when application source files change.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo chef cook --release --recipe-path recipe.json
 
-# Copy application source
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY migrations ./migrations
 
-# Compile application using cached dependencies
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --release --bin url_shortener \
     && cp target/release/url_shortener /usr/local/bin/url_shortener
 
-
 # =========================================================
-# 5. PRODUCTION RUNTIME
+# 4. PRODUCTION RUNTIME (AWS ECS / Container-ready)
 # =========================================================
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home appuser
 
 WORKDIR /app
 
 COPY --from=builder /usr/local/bin/url_shortener ./url_shortener
-
 COPY --from=builder /app/migrations ./migrations
 
-COPY --from=frontend /app/frontend/dist ./frontend/dist
+RUN chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
 CMD ["./url_shortener"]

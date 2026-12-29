@@ -22,7 +22,12 @@ impl FromRequestParts<AppState> for AuthUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(&parts.headers)?;
-        let claims = validate_token(&token, &state.config.jwt_secret)?;
+        let claims = validate_token(
+            &token,
+            &state.config.jwt_secret,
+            &state.config.jwt_issuer,
+            &state.config.jwt_audience,
+        )?;
         Ok(AuthUser(claims))
     }
 }

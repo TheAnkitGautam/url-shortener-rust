@@ -6,8 +6,8 @@ const optionalSlug = z
   .toLowerCase()
   .optional()
   .transform((value) => (value ? value : undefined))
-  .refine((value) => !value || /^[a-z0-9-]{4,32}$/.test(value), {
-    message: "Use 4-32 lowercase letters, numbers, or hyphens.",
+  .refine((value) => !value || /^[a-z0-9-]{4,20}$/.test(value), {
+    message: "Use 4-20 lowercase letters, numbers, or hyphens.",
   });
 
 const optionalPositiveInt = z.coerce
@@ -26,7 +26,7 @@ export const createLinkSchema = z
     maxClicks: optionalPositiveInt,
     variants: z.array(
       z.object({
-        label: z.string().trim().min(1, "Label is required.").max(64),
+        label: z.string().trim().min(1, "Label is required.").max(50),
         destinationUrl: z.string().trim(),
         trafficPercentage: z.coerce.number().int().min(1).max(99),
       }),

@@ -8,7 +8,9 @@ use axum::{
 };
 use bcrypt::{hash, verify};
 use chrono::{DateTime, Duration, Utc};
+use hmac::{Hmac, Mac};
 use rand::Rng;
+use sha2::{Digest, Sha256};
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
 use validator::Validate;
@@ -21,9 +23,12 @@ use crate::{
     AppState,
 };
 
+type HmacSha256 = Hmac<Sha256>;
+
 const REFRESH_COOKIE_NAME: &str = "refresh_token";
 const REFRESH_COOKIE_PATH: &str = "/api/auth";
 const BCRYPT_COST: u32 = 12;
+const MAX_OTP_ATTEMPTS: i32 = 3;
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,8 +98,8 @@ pub async fn register(
 
     let user_id = Uuid::new_v4();
 
-    // The database unique constraint on normalized_email should also
-    // protect against two simultaneous registration requests.
+    let mut tx = state.db.begin().await?;
+
     let insert_result = sqlx::query(
         r#"
         INSERT INTO users (
@@ -115,7 +120,7 @@ pub async fn register(
     .bind(&email)
     .bind(&email)
     .bind(&password_hash)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await;
 
     if let Err(error) = insert_result {
@@ -130,9 +135,13 @@ pub async fn register(
         return Err(error.into());
     }
 
-    // If email delivery fails, the account remains unverified.
-    // The user can request another OTP through resend-otp.
-    send_otp_internal(&state, &email).await?;
+    // Send OTP before committing so failed email delivery rolls back user creation.
+    if let Err(err) = send_otp_internal(&state, &email).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+
+    tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,
@@ -157,21 +166,7 @@ pub async fn verify_email(
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     let email = normalize_email(&req.email);
-
-    let otp_key = cache_keys::otp_key(&email);
-    let stored_otp: Option<String> = state.redis.get(&otp_key).await?;
-
-    match stored_otp {
-        None => {
-            return Err(AppError::BadRequest(
-                "OTP expired or not found.".to_string(),
-            ));
-        }
-        Some(otp) if otp != req.otp.trim() => {
-            return Err(AppError::BadRequest("Invalid OTP.".to_string()));
-        }
-        Some(_) => {}
-    }
+    validate_otp_or_fail(&state, &email, req.otp.trim()).await?;
 
     let user: Option<User> =
         sqlx::query_as("SELECT * FROM users WHERE normalized_email = $1 LIMIT 1")
@@ -179,8 +174,8 @@ pub async fn verify_email(
             .fetch_optional(&state.db)
             .await?;
 
-    let user = user
-        .ok_or_else(|| AppError::BadRequest("No account was found for this email.".to_string()))?;
+    let mut user = user
+        .ok_or_else(|| AppError::NotFound("No account was found for this email.".to_string()))?;
 
     if user.is_email_verified {
         return Err(AppError::BadRequest(
@@ -207,10 +202,10 @@ pub async fn verify_email(
         ));
     }
 
+    user.is_email_verified = true;
+
     let ip_address = get_client_ip(&headers);
     let session = create_session(&state, &user, &ip_address).await?;
-
-    state.redis.delete(&otp_key).await?;
 
     let response_headers =
         create_refresh_cookie(&session.refresh_token, session.refresh_expires_at)?;
@@ -239,7 +234,7 @@ pub async fn resend_otp(
             .await?;
 
     let user = user
-        .ok_or_else(|| AppError::BadRequest("No account was found for this email.".to_string()))?;
+        .ok_or_else(|| AppError::NotFound("No account was found for this email.".to_string()))?;
 
     if user.is_email_verified {
         return Err(AppError::BadRequest(
@@ -247,19 +242,35 @@ pub async fn resend_otp(
         ));
     }
 
-    let attempts_key = cache_keys::otp_attempts_key(&email);
-    let attempts = state.redis.increment(&attempts_key).await?;
+    let cooldown_key = cache_keys::otp_cooldown_key(&email);
+    if let Some(remaining) = state.redis.ttl_seconds(&cooldown_key).await? {
+        return Err(AppError::BadRequest(format!(
+            "Please wait {} seconds before requesting another OTP.",
+            remaining
+        )));
+    }
 
-    if attempts == 1 {
+    let resends_key = cache_keys::otp_resends_key(&email);
+    let resends = state.redis.increment(&resends_key).await?;
+    if resends == 1 {
         state
             .redis
-            .expire(&attempts_key, StdDuration::from_secs(600))
+            .expire(&resends_key, StdDuration::from_secs(3600))
             .await?;
     }
 
-    if attempts > 3 {
+    if resends > state.config.otp_max_resends_per_hour {
         return Err(AppError::RateLimitExceeded);
     }
+
+    state
+        .redis
+        .set(
+            &cooldown_key,
+            &"1",
+            StdDuration::from_secs(state.config.otp_resend_cooldown_seconds),
+        )
+        .await?;
 
     send_otp_internal(&state, &email).await?;
 
@@ -294,7 +305,9 @@ pub async fn login(
         user.ok_or_else(|| AppError::Unauthorized("Invalid email or password.".to_string()))?;
 
     if !user.is_email_verified {
-        return Err(AppError::Unauthorized("Email not verified.".to_string()));
+        return Err(AppError::Forbidden(
+            "Please verify your email before logging in.".to_string(),
+        ));
     }
 
     let password_valid = verify(&req.password, &user.password_hash)
@@ -326,28 +339,23 @@ pub async fn refresh_token(
     headers: HeaderMap,
 ) -> AppResult<(StatusCode, HeaderMap, Json<LoginResponse>)> {
     let old_refresh_token = get_refresh_token_from_cookie(&headers)?;
+    let old_token_hash = hash_refresh_token(&old_refresh_token);
 
-    let tokens: Vec<RefreshToken> = sqlx::query_as(
+    let old_token: Option<RefreshToken> = sqlx::query_as(
         r#"
         SELECT *
         FROM refresh_tokens
-        WHERE revoked_at_utc IS NULL
+        WHERE token_hash = $1
+          AND revoked_at_utc IS NULL
           AND expires_at_utc > NOW()
+        LIMIT 1
         "#,
     )
-    .fetch_all(&state.db)
+    .bind(&old_token_hash)
+    .fetch_optional(&state.db)
     .await?;
 
-    let mut matched_token: Option<RefreshToken> = None;
-
-    for token in tokens {
-        if verify(&old_refresh_token, &token.token_hash).unwrap_or(false) {
-            matched_token = Some(token);
-            break;
-        }
-    }
-
-    let old_token = matched_token
+    let old_token = old_token
         .ok_or_else(|| AppError::Unauthorized("Invalid or expired refresh token.".to_string()))?;
 
     let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE id = $1 LIMIT 1")
@@ -358,19 +366,22 @@ pub async fn refresh_token(
     let user = user.ok_or_else(|| AppError::Unauthorized("User not found.".to_string()))?;
 
     if !user.is_email_verified {
-        return Err(AppError::Unauthorized("Email not verified.".to_string()));
+        return Err(AppError::Forbidden("Email not verified.".to_string()));
     }
 
     let new_access_token = generate_token(
         user.id,
         &user.email,
+        user.is_email_verified,
         &state.config.jwt_secret,
+        &state.config.jwt_issuer,
+        &state.config.jwt_audience,
         state.config.jwt_expiry_minutes,
     )?;
 
-    let new_refresh_token = Uuid::new_v4().to_string();
-    let new_refresh_hash = hash(&new_refresh_token, BCRYPT_COST)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    let new_refresh_token = generate_refresh_token();
+    let new_refresh_hash = hash_refresh_token(&new_refresh_token);
+    let ip_address = get_client_ip(&headers);
 
     let now = Utc::now();
     let refresh_expires_at = now + Duration::days(state.config.refresh_token_expiry_days);
@@ -382,12 +393,14 @@ pub async fn refresh_token(
         r#"
         UPDATE refresh_tokens
         SET revoked_at_utc = NOW(),
-            replaced_by_token_hash = $1
-        WHERE id = $2
+            revoked_by_ip = $1,
+            replaced_by_token_hash = $2
+        WHERE id = $3
           AND revoked_at_utc IS NULL
           AND expires_at_utc > NOW()
         "#,
     )
+    .bind(&ip_address)
     .bind(&new_refresh_hash)
     .bind(old_token.id)
     .execute(&mut *tx)
@@ -418,7 +431,7 @@ pub async fn refresh_token(
     .bind(user.id)
     .bind(&new_refresh_hash)
     .bind(refresh_expires_at)
-    .bind(get_client_ip(&headers))
+    .bind(&ip_address)
     .execute(&mut *tx)
     .await?;
 
@@ -451,34 +464,22 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> AppResult<(StatusCode, HeaderMap)> {
     if let Ok(refresh_token) = get_refresh_token_from_cookie(&headers) {
-        let tokens: Vec<RefreshToken> = sqlx::query_as(
+        let token_hash = hash_refresh_token(&refresh_token);
+        let ip_address = get_client_ip(&headers);
+
+        sqlx::query(
             r#"
-            SELECT *
-            FROM refresh_tokens
-            WHERE revoked_at_utc IS NULL
-              AND expires_at_utc > NOW()
+            UPDATE refresh_tokens
+            SET revoked_at_utc = NOW(),
+                revoked_by_ip = $1
+            WHERE token_hash = $2
+              AND revoked_at_utc IS NULL
             "#,
         )
-        .fetch_all(&state.db)
+        .bind(&ip_address)
+        .bind(&token_hash)
+        .execute(&state.db)
         .await?;
-
-        for token in tokens {
-            if verify(&refresh_token, &token.token_hash).unwrap_or(false) {
-                sqlx::query(
-                    r#"
-                    UPDATE refresh_tokens
-                    SET revoked_at_utc = NOW()
-                    WHERE id = $1
-                      AND revoked_at_utc IS NULL
-                    "#,
-                )
-                .bind(token.id)
-                .execute(&state.db)
-                .await?;
-
-                break;
-            }
-        }
     }
 
     let mut response_headers = HeaderMap::new();
@@ -511,14 +512,15 @@ async fn create_session(
     let access_token = generate_token(
         user.id,
         &user.email,
+        user.is_email_verified,
         &state.config.jwt_secret,
+        &state.config.jwt_issuer,
+        &state.config.jwt_audience,
         state.config.jwt_expiry_minutes,
     )?;
 
-    let refresh_token = Uuid::new_v4().to_string();
-
-    let refresh_token_hash =
-        hash(&refresh_token, BCRYPT_COST).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    let refresh_token = generate_refresh_token();
+    let refresh_token_hash = hash_refresh_token(&refresh_token);
 
     let refresh_expires_at = now + Duration::days(state.config.refresh_token_expiry_days);
 
@@ -560,7 +562,7 @@ async fn create_session(
 }
 
 // --------------------------------------------------
-// OTP generation and email delivery
+// OTP generation, hashing, and verification
 // --------------------------------------------------
 
 async fn send_otp_internal(state: &AppState, email: &str) -> AppResult<()> {
@@ -568,13 +570,15 @@ async fn send_otp_internal(state: &AppState, email: &str) -> AppResult<()> {
         .map(|_| rand::thread_rng().gen_range(0..10).to_string())
         .collect();
 
+    let otp_hash = compute_otp_hmac(&state.config.otp_secret, &otp)?;
+    let stored = format!("{}:0", otp_hash);
     let otp_key = cache_keys::otp_key(email);
 
     state
         .redis
         .set(
             &otp_key,
-            &otp,
+            &stored,
             StdDuration::from_secs(state.config.otp_expiry_seconds),
         )
         .await?;
@@ -582,6 +586,94 @@ async fn send_otp_internal(state: &AppState, email: &str) -> AppResult<()> {
     state.ses.send_otp(email, &otp).await?;
 
     Ok(())
+}
+
+async fn validate_otp_or_fail(state: &AppState, email: &str, provided_otp: &str) -> AppResult<()> {
+    let otp_key = cache_keys::otp_key(email);
+    let stored: Option<String> = state.redis.get(&otp_key).await?;
+
+    let stored = stored.ok_or_else(|| AppError::BadRequest("OTP expired or not found.".to_string()))?;
+
+    let Some((stored_hash, attempts_str)) = stored.split_once(':') else {
+        let _ = state.redis.delete(&otp_key).await;
+        return Err(AppError::BadRequest("Invalid OTP data.".to_string()));
+    };
+
+    let Ok(attempts) = attempts_str.parse::<i32>() else {
+        let _ = state.redis.delete(&otp_key).await;
+        return Err(AppError::BadRequest("Invalid OTP data.".to_string()));
+    };
+
+    if attempts >= MAX_OTP_ATTEMPTS {
+        let _ = state.redis.delete(&otp_key).await;
+        return Err(AppError::BadRequest(
+            "Maximum OTP attempts exceeded. Please request a new OTP.".to_string(),
+        ));
+    }
+
+    if verify_otp_hmac(&state.config.otp_secret, provided_otp, stored_hash)? {
+        state.redis.delete(&otp_key).await?;
+        return Ok(());
+    }
+
+    let next_attempts = attempts + 1;
+    if next_attempts >= MAX_OTP_ATTEMPTS {
+        state.redis.delete(&otp_key).await?;
+        return Err(AppError::BadRequest(
+            "Maximum OTP attempts exceeded. Please request a new OTP.".to_string(),
+        ));
+    }
+
+    let remaining_ttl = state.redis.ttl_seconds(&otp_key).await?;
+    let Some(ttl_secs) = remaining_ttl else {
+        return Err(AppError::BadRequest("OTP expired or not found.".to_string()));
+    };
+
+    state
+        .redis
+        .set(
+            &otp_key,
+            &format!("{}:{}", stored_hash, next_attempts),
+            StdDuration::from_secs(ttl_secs as u64),
+        )
+        .await?;
+
+    let remaining = MAX_OTP_ATTEMPTS - next_attempts;
+    Err(AppError::BadRequest(format!(
+        "Invalid OTP. {} attempt(s) remaining.",
+        remaining
+    )))
+}
+
+fn compute_otp_hmac(secret: &str, otp: &str) -> AppResult<String> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    mac.update(otp.as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn verify_otp_hmac(secret: &str, otp: &str, stored_hex: &str) -> AppResult<bool> {
+    let Ok(expected_bytes) = hex::decode(stored_hex) else {
+        return Ok(false);
+    };
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    mac.update(otp.as_bytes());
+    Ok(mac.verify_slice(&expected_bytes).is_ok())
+}
+
+// --------------------------------------------------
+// Refresh token helpers
+// --------------------------------------------------
+
+fn generate_refresh_token() -> String {
+    let bytes: [u8; 32] = rand::thread_rng().gen();
+    hex::encode(bytes)
+}
+
+fn hash_refresh_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    hex::encode(digest)
 }
 
 // --------------------------------------------------
@@ -642,12 +734,13 @@ fn normalize_email(email: &str) -> String {
 fn get_client_ip(headers: &HeaderMap) -> String {
     // Use X-Forwarded-For only when your reverse proxy is trusted
     // and configured to overwrite this header.
-    headers
+    let ip = headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+
+    ip.chars().take(45).collect()
 }
