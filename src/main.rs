@@ -38,6 +38,9 @@ async fn main() {
         .init();
 
     let config = Arc::new(AppConfig::from_env());
+    if !config.use_click_counters {
+        tracing::warn!("USE_CLICK_COUNTERS=false: max-click limits are not enforced");
+    }
 
     // Database
     let db = PgPoolOptions::new()
@@ -170,10 +173,13 @@ async fn main() {
         .await
         .expect("Failed to bind");
 
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("Server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("Server error");
 }
 
 async fn readiness_check(State(state): State<AppState>) -> StatusCode {
